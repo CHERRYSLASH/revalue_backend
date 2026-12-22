@@ -7,12 +7,13 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 from typing import Annotated, Literal
 import models
 import database
 from passlib.context import CryptContext
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 import jwt
 from datetime import datetime, timedelta
 
@@ -114,9 +115,22 @@ def find_product(product_id: int, db: Session) -> models.Product:
     return product
 
 
+def lock_product(product_id: int, db: Session, seller: models.User | None = None) -> models.Product:
+    """Finds a product, and makes other changes to its sale wait until this one is saved.
+
+    Call it before reading requests, so two people can never both get the item.
+    """
+    product = db.query(models.Product).filter_by(id=product_id).populate_existing().with_for_update().first()
+    if not product:
+        raise HTTPException(404, "This item is no longer for sale")
+    if seller and product.seller_id != seller.id:
+        raise HTTPException(403, "Only the seller can do this")
+    return product
+
+
 @app.get("/api/products")
 def get_products(db: Db):
-    return db.query(models.Product).order_by(models.Product.id.desc()).all()
+    return db.query(models.Product).filter(models.Product.status.in_(["for_sale", "reserved"])).order_by(models.Product.id.desc()).all()
 
 @app.post("/api/products")
 def add_product(
@@ -161,26 +175,256 @@ def add_product(
 
 @app.delete("/api/products/{product_id}", status_code=204)
 def remove_product(product_id: int, user: CurrentUser, db: Db):
-    product = find_product(product_id, db)
-    if product.seller_id != user.id:
-        raise HTTPException(403, "Only the seller can remove this item")
+    product = lock_product(product_id, db, seller=user)
+    if product.status == "reserved":
+        raise HTTPException(409, "Someone has reserved this item. Cancel the reservation first.")
+    if product.status == "sold":
+        raise HTTPException(409, "Sold items cannot be removed")
+    if product.status == "removed":
+        raise HTTPException(404, "This item is already removed")
     paths = product.photos or []
     db.query(models.SavedItem).filter_by(product_id=product_id).delete()
+    requests = db.query(models.PurchaseRequest).filter_by(product_id=product_id)
+    if requests.filter(has_messages).first():
+        # Someone may still need to report what was said.
+        requests.filter_by(status="waiting").update({"status": "declined"})
+        product.status = "removed"
+        db.commit()
+        return
+    requests.delete()
     db.delete(product)
     db.commit()
     for path in paths:
         (UPLOADS / Path(path).name).unlink(missing_ok=True)
 
 
-@app.get("/api/saved")
-def get_saved(user: CurrentUser, db: Db):
-    return (
+# For filtering requests.
+has_messages = select(models.Message.id).where(models.Message.request_id == models.PurchaseRequest.id).exists()
+
+@app.get("/api/deals")
+def get_deals(user: CurrentUser, db: Db):
+    """The user's saved items, the requests they sent, and the requests for their items."""
+    saved = (
         db.query(models.Product)
         .join(models.SavedItem, models.SavedItem.product_id == models.Product.id)
         .filter(models.SavedItem.user_id == user.id)
         .order_by(models.Product.id.desc())
+    )
+    unread = (
+        select(func.count(models.Message.id))
+        .where(
+            models.Message.request_id == models.PurchaseRequest.id,
+            models.Message.sender_id != user.id,
+            models.Message.is_read.is_(False),
+        )
+        .correlate(models.PurchaseRequest)
+        .scalar_subquery()
+    )
+    requests = (
+        db.query(models.PurchaseRequest, models.Product, models.User.full_name, has_messages, unread)
+        .join(models.Product, models.PurchaseRequest.product_id == models.Product.id)
+        .join(models.User, models.PurchaseRequest.buyer_id == models.User.id)
+        .order_by(models.PurchaseRequest.id.desc())
+    )
+    # Ended requests stay visible if there is a chat, so that it can still be reported.
+    buying = requests.filter(
+        models.PurchaseRequest.buyer_id == user.id,
+        or_(models.PurchaseRequest.status != "cancelled", has_messages),
+    )
+    selling = requests.filter(
+        models.Product.seller_id == user.id,
+        or_(models.PurchaseRequest.status.in_(["waiting", "accepted"]), has_messages),
+    )
+
+    def deals(rows, is_buying):
+        return [
+            {
+                "id": request.id,
+                "status": request.status,
+                "person": product.seller_name if is_buying else buyer,
+                "product": product,
+                "has_messages": chatted,
+                "unread": unread,
+            }
+            for request, product, buyer, chatted, unread in rows
+        ]
+
+    return {"saved": saved.all(), "buying": deals(buying, True), "selling": deals(selling, False)}
+
+@app.post("/api/products/{product_id}/request", status_code=204)
+def request_item(product_id: int, user: CurrentUser, db: Db):
+    product = lock_product(product_id, db)
+    if product.seller_id is None:
+        raise HTTPException(409, "This is a sample item, so nobody can sell it to you")
+    if product.seller_id == user.id:
+        raise HTTPException(409, "This is your own item")
+    if product.status == "reserved":
+        raise HTTPException(409, "Someone else has already reserved this item")
+    if product.status != "for_sale":
+        raise HTTPException(409, "This item is no longer for sale")
+    if is_blocked(user.id, product.seller_id, db):
+        raise HTTPException(409, "You cannot request this item")
+    request = db.query(models.PurchaseRequest).filter_by(product_id=product_id, buyer_id=user.id).first()
+    if request:
+        request.status = "waiting"
+    else:
+        db.add(models.PurchaseRequest(product_id=product_id, buyer_id=user.id))
+    db.commit()
+
+@app.delete("/api/products/{product_id}/request", status_code=204)
+def cancel_request(product_id: int, user: CurrentUser, db: Db):
+    product = lock_product(product_id, db)
+    request = db.query(models.PurchaseRequest).filter_by(product_id=product_id, buyer_id=user.id).first()
+    if not request:
+        return
+    if request.status == "accepted":
+        if product.status == "sold":
+            raise HTTPException(409, "This item is already sold to you")
+        product.status = "for_sale"
+    if db.query(models.Message).filter_by(request_id=request.id).first():
+        # Deleting it would let someone be rude and then wipe the chat before it is reported.
+        request.status = "cancelled"
+    else:
+        db.delete(request)
+    db.commit()
+
+@app.post("/api/products/{product_id}/requests/{request_id}/{answer}", status_code=204)
+def answer_request(
+    product_id: int, request_id: int, answer: Literal["accept", "decline"], user: CurrentUser, db: Db
+):
+    product = lock_product(product_id, db, seller=user)
+    requests = db.query(models.PurchaseRequest).filter_by(product_id=product_id)
+    request = requests.filter_by(id=request_id).first()
+    if not request:
+        raise HTTPException(404, "The buyer has cancelled this request")
+    if product.status == "sold":
+        raise HTTPException(409, "This item is already sold")
+
+    if answer == "accept":
+        if product.status != "for_sale" or request.status != "waiting":
+            raise HTTPException(409, "This request can no longer be accepted")
+        requests.update({"status": "declined"})
+        request.status = "accepted"
+        product.status = "reserved"
+    else:
+        if request.status == "accepted":
+            product.status = "for_sale"
+        request.status = "declined"
+    db.commit()
+
+@app.post("/api/products/{product_id}/sold", status_code=204)
+def mark_as_sold(product_id: int, user: CurrentUser, db: Db):
+    product = lock_product(product_id, db, seller=user)
+    if product.status != "reserved":
+        raise HTTPException(409, "Only a reserved item can be marked as sold")
+    product.status = "sold"
+    db.commit()
+
+
+class NewMessage(BaseModel):
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+class NewReport(BaseModel):
+    reason: Literal["Rude or threatening", "Did not turn up", "Scam or fake item", "Something else"]
+
+def is_blocked(user_id: int, other_id: int, db: Session) -> bool:
+    """Whether either of the two has blocked the other."""
+    pair = [user_id, other_id]
+    return db.query(models.Block).filter(
+        models.Block.blocker_id.in_(pair), models.Block.blocked_id.in_(pair)
+    ).first() is not None
+
+def find_chat(request_id: int, user: models.User, db: Session, lock: bool = False):
+    """The request, its product, and the id of the other person. Only for the two people in it."""
+    query = db.query(models.PurchaseRequest).filter_by(id=request_id).populate_existing()
+    request = (query.with_for_update() if lock else query).first()
+    product = request and db.get(models.Product, request.product_id)
+    if not request or user.id not in (request.buyer_id, product.seller_id):
+        raise HTTPException(404, "This chat no longer exists")
+    return request, product, product.seller_id if user.id == request.buyer_id else request.buyer_id
+
+@app.get("/api/chats/{request_id}")
+def read_chat(request_id: int, user: CurrentUser, db: Db, after: int = 0):
+    """The messages after the one with id [after]. Marks them as read."""
+    request, _, other_id = find_chat(request_id, user, db)
+    messages = (
+        db.query(models.Message)
+        .filter(models.Message.request_id == request_id, models.Message.id > after)
+        .order_by(models.Message.id)
         .all()
     )
+    reply = {
+        "can_send": request.status == "accepted" and not is_blocked(user.id, other_id, db),
+        "messages": [
+            {"id": m.id, "mine": m.sender_id == user.id, "text": m.text, "sent_at": m.sent_at} for m in messages
+        ],
+    }
+    new = [m for m in messages if m.sender_id != user.id and not m.is_read]
+    for message in new:
+        message.is_read = True
+    if new:
+        db.commit()
+    return reply
+
+@app.post("/api/chats/{request_id}", status_code=204)
+def send_message(request_id: int, message: NewMessage, user: CurrentUser, db: Db):
+    # Locked so that messages get their ids in the order they are saved. read_chat relies on that.
+    request, _, other_id = find_chat(request_id, user, db, lock=True)
+    if request.status != "accepted" or is_blocked(user.id, other_id, db):
+        raise HTTPException(409, "This chat is closed")
+    db.add(models.Message(request_id=request_id, sender_id=user.id, text=message.text))
+    db.commit()
+
+@app.post("/api/chats/{request_id}/report", status_code=204)
+def report_person(request_id: int, report: NewReport, user: CurrentUser, db: Db):
+    _, product, other_id = find_chat(request_id, user, db)
+    chat = (
+        db.query(models.Message, models.User.full_name)
+        .join(models.User, models.Message.sender_id == models.User.id)
+        .filter(models.Message.request_id == request_id)
+        .order_by(models.Message.id)
+    )
+    db.add(models.Report(
+        reporter_id=user.id,
+        reported_id=other_id,
+        reason=report.reason,
+        product_name=product.name,
+        chat=[{"from": name, "text": m.text, "sent_at": m.sent_at} for m, name in chat],
+    ))
+    db.commit()
+
+@app.post("/api/chats/{request_id}/block", status_code=204)
+def block_person(request_id: int, user: CurrentUser, db: Db):
+    """Stops messages and new requests between the two, and ends their unfinished deals."""
+    _, _, other_id = find_chat(request_id, user, db)
+    db.merge(models.Block(blocker_id=user.id, blocked_id=other_id))
+
+    between_them = or_(
+        and_(models.PurchaseRequest.buyer_id == user.id, models.Product.seller_id == other_id),
+        and_(models.PurchaseRequest.buyer_id == other_id, models.Product.seller_id == user.id),
+    )
+    unfinished = models.PurchaseRequest.status.in_(["waiting", "accepted"])
+    rows = (
+        db.query(models.Product.id)
+        .join(models.PurchaseRequest, models.PurchaseRequest.product_id == models.Product.id)
+        .filter(between_them, unfinished)
+        .distinct()
+    )
+    # Always in the same order, so two people blocking each other cannot wait on each other forever.
+    for product_id in sorted(product_id for product_id, in rows):
+        product = lock_product(product_id, db)
+        if product.status == "sold":
+            continue
+        for request in db.query(models.PurchaseRequest).filter(
+            models.PurchaseRequest.product_id == product_id,
+            models.PurchaseRequest.buyer_id.in_([user.id, other_id]),
+            unfinished,
+        ):
+            if request.status == "accepted":
+                product.status = "for_sale"
+            request.status = "declined"
+    db.commit()
+
 
 @app.put("/api/saved/{product_id}", status_code=204)
 def save_item(product_id: int, user: CurrentUser, db: Db):

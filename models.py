@@ -1,4 +1,9 @@
-from sqlalchemy import JSON, Column, Float, ForeignKey, Integer, String
+import time
+
+from sqlalchemy import (
+    JSON, BigInteger, Boolean, Column, Float, ForeignKey, Integer, String, UniqueConstraint, func, select
+)
+from sqlalchemy.orm import aliased, column_property
 from database import Base
 
 
@@ -27,6 +32,63 @@ class Product(Base):
     seller_id = Column(Integer, ForeignKey("users.id"))
     # Paths of all photos. image_url is the first one.
     photos = Column(JSON)
+    # for_sale, reserved (a request was accepted), sold, or removed (kept only for its chats).
+    status = Column(String, nullable=False, default="for_sale", server_default="for_sale")
+
+_sold = aliased(Product)
+Product.seller_sold = column_property(
+    select(func.count(_sold.id))
+    .where(_sold.seller_id == Product.seller_id, _sold.status == "sold")
+    .correlate(Product.__table__)
+    .scalar_subquery()
+)
+
+class PurchaseRequest(Base):
+    __tablename__ = "purchase_requests"
+    __table_args__ = (UniqueConstraint("product_id", "buyer_id"),)
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False)
+    buyer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # waiting, accepted, declined (by the seller) or cancelled (by the buyer).
+    status = Column(String, nullable=False, default="waiting", server_default="waiting")
+
+def _now():
+    return int(time.time())
+
+class Message(Base):
+    """Part of the chat between the buyer and the seller of one request."""
+    __tablename__ = "messages"
+
+    id = Column(Integer, primary_key=True)
+    request_id = Column(
+        Integer, ForeignKey("purchase_requests.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sender_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    text = Column(String, nullable=False)
+    # Seconds since 1970, so time zones cannot confuse it.
+    sent_at = Column(BigInteger, nullable=False, default=_now)
+    # Whether the other person has seen it.
+    is_read = Column(Boolean, nullable=False, default=False)
+
+class Block(Base):
+    __tablename__ = "blocks"
+
+    blocker_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    blocked_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+
+class Report(Base):
+    """Read them with show_reports.py."""
+    __tablename__ = "reports"
+
+    id = Column(Integer, primary_key=True)
+    reporter_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reported_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reason = Column(String, nullable=False)
+    product_name = Column(String)
+    # A copy, so it does not depend on the chat still being there.
+    chat = Column(JSON, nullable=False)
+    sent_at = Column(BigInteger, nullable=False, default=_now)
 
 class SavedItem(Base):
     __tablename__ = "saved_items"

@@ -22,6 +22,7 @@ def client(monkeypatch):
     monkeypatch.setitem(main.app.dependency_overrides, database.get_db, lambda: session)
     session.add(models.User(full_name="Ana", email="ana@example.com", password="unused"))
     session.add(models.User(full_name="Bo", email="bo@example.com", password="unused"))
+    session.add(models.User(full_name="Cy", email="cy@example.com", password="unused"))
     session.commit()
     yield TestClient(main.app, headers=login("ana"))
     session.close()
@@ -126,7 +127,7 @@ def test_only_the_seller_can_remove_an_item(client):
 
     assert client.delete(url).status_code == 204
     assert client.get("/api/products").json() == []
-    assert client.get("/api/saved", headers=login("bo")).json() == []
+    assert client.get("/api/deals", headers=login("bo")).json()["saved"] == []
     assert stored_files() == before
     assert client.delete(url).status_code == 404
 
@@ -135,12 +136,12 @@ def test_saved_items_are_private_and_saving_twice_is_fine(client):
     item = add(client).json()["id"]
     for _ in range(2):
         assert client.put(f"/api/saved/{item}").status_code == 204
-    assert [saved["id"] for saved in client.get("/api/saved").json()] == [item]
-    assert client.get("/api/saved", headers=login("bo")).json() == []
+    assert [saved["id"] for saved in client.get("/api/deals").json()["saved"]] == [item]
+    assert client.get("/api/deals", headers=login("bo")).json()["saved"] == []
 
     for _ in range(2):
         assert client.delete(f"/api/saved/{item}").status_code == 204
-    assert client.get("/api/saved").json() == []
+    assert client.get("/api/deals").json()["saved"] == []
     assert client.put("/api/saved/999").status_code == 404
 
 
@@ -154,7 +155,6 @@ def test_everything_else_needs_a_login(client):
     del client.headers["Authorization"]
     for method, path in [
         ("DELETE", f"/api/products/{item}"),
-        ("GET", "/api/saved"),
         ("PUT", f"/api/saved/{item}"),
         ("DELETE", f"/api/saved/{item}"),
     ]:
