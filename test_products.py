@@ -28,8 +28,12 @@ def client(monkeypatch):
     session.close()
 
 
+# Matches the password of the users above.
+MARK = main.password_mark(models.User(password="unused"))
+
+
 def login(name):
-    return {"Authorization": f"Bearer {main.create_access_token({'sub': f'{name}@example.com'})}"}
+    return {"Authorization": f"Bearer {main.create_access_token({'sub': f'{name}@example.com', 'pwd': MARK})}"}
 
 
 def photo(size=(40, 30), kind="JPEG", **options):
@@ -168,7 +172,7 @@ def _forged():
 
 def _expired(monkeypatch):
     monkeypatch.setattr(main, "ACCESS_TOKEN_EXPIRE_MINUTES", -1)
-    return main.create_access_token({"sub": "ana@example.com"})
+    return main.create_access_token({"sub": "ana@example.com", "pwd": MARK})
 
 
 @pytest.mark.parametrize(
@@ -178,7 +182,7 @@ def _expired(monkeypatch):
         lambda _: "Bearer nonsense",
         lambda _: f"Bearer {_forged()}",
         lambda monkeypatch: f"Bearer {_expired(monkeypatch)}",
-        lambda _: f"Bearer {main.create_access_token({'sub': 'deleted@example.com'})}",
+        lambda _: f"Bearer {main.create_access_token({'sub': 'deleted@example.com', 'pwd': MARK})}",
         lambda _: f"Bearer {main.create_access_token({})}",
     ],
     ids=["missing", "nonsense", "forged", "expired", "deleted user", "no user"],

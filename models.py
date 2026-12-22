@@ -17,7 +17,7 @@ class User(Base):
     college_email_confirmed = Column(Boolean, nullable=False, default=False, server_default=false())
 
 class PendingSignup(Base):
-    """Someone who still has to enter the code from their email. Becomes a User once they do."""
+    """Someone who still has to enter the code from their email, to join or to reset their password."""
     __tablename__ = "pending_signups"
 
     # Known only to the app that signed up, so nobody else can confirm it with their own code.
@@ -29,6 +29,8 @@ class PendingSignup(Base):
     codes_sent = Column(Integer, nullable=False)
     wrong_tries = Column(Integer, nullable=False)
     last_sent_at = Column(BigInteger, nullable=False)
+    # True if the account exists and `password` is to replace its old one.
+    is_reset = Column(Boolean, nullable=False, default=False, server_default=false())
 
 class Product(Base):
     __tablename__ = "products"

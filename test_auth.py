@@ -31,7 +31,7 @@ def client(monkeypatch):
 def inbox(monkeypatch):
     """Every (email, code) that was sent."""
     sent = []
-    monkeypatch.setattr(mail, "send_code", lambda to, code: sent.append((to, code)))
+    monkeypatch.setattr(mail, "send_code", lambda to, code, is_reset: sent.append((to, code)))
     return sent
 
 
@@ -188,7 +188,7 @@ def test_unknown_signups_are_refused(client):
 
 
 def test_if_the_email_fails_the_user_is_told_and_can_try_again(client, monkeypatch):
-    def fail(to, code):
+    def fail(to, code, is_reset):
         raise smtplib.SMTPAuthenticationError(535, b"bad password")
 
     monkeypatch.setattr(mail, "send_code", fail)
@@ -216,13 +216,13 @@ def test_the_email_itself(monkeypatch, capsys):
             sent.append((message["To"], message["From"], "012345" in message.get_content()))
 
     monkeypatch.setattr(mail.smtplib, "SMTP_SSL", Server)
-    mail.send_code("ana@college.edu", "012345")
+    mail.send_code("ana@college.edu", "012345", is_reset=False)
     assert sent == [], "no account is set"
     assert "012345" in capsys.readouterr().out
 
     monkeypatch.setenv("SMTP_USER", "revalue@gmail.com")
     monkeypatch.setenv("SMTP_PASSWORD", "app password")
-    mail.send_code("ana@college.edu", "012345")
+    mail.send_code("ana@college.edu", "012345", is_reset=False)
     assert sent == [
         ("smtp.gmail.com", 465, True),
         ("revalue@gmail.com", "app password"),
@@ -236,3 +236,93 @@ def test_a_forgotten_signup_expires(client, inbox, clock):
     clock(3601)
     assert resend(client, token) == 400
     assert verify(client, token, inbox[0][1]).status_code == 400
+
+
+NEW = "a-new-password"
+
+
+@pytest.fixture
+def ana(client, inbox):
+    """Ana has an account. Returns her login."""
+    token = signup(client).json()["token"]
+    access = verify(client, token, inbox.pop()[1]).json()["access_token"]
+    return {"Authorization": f"Bearer {access}"}
+
+
+def reset(client, email=ANA["email"], password=NEW):
+    return client.post("/api/auth/reset", json={"email": email, "password": password})
+
+
+def test_a_forgotten_password_can_be_reset(client, inbox, ana):
+    token = reset(client, email=" Ana@College.edu ").json()["token"]
+    assert login(client) == 200, "nothing changes before the code is confirmed"
+    assert login(client, password=NEW) == 401
+    assert verify(client, token, wrong(inbox[0][1])).status_code == 400
+
+    confirmed = verify(client, token, inbox[0][1])
+    assert confirmed.status_code == 200
+    access = {"Authorization": f"Bearer {confirmed.json()['access_token']}"}
+    assert client.get("/api/deals", headers=access).status_code == 200
+    assert login(client, password=NEW) == 200
+    assert login(client) == 401
+    assert verify(client, token, inbox[0][1]).status_code == 400, "a code works once"
+
+
+def test_a_reset_ends_other_logins(client, inbox, ana):
+    assert client.get("/api/deals", headers=ana).status_code == 200
+    token = reset(client).json()["token"]
+    assert client.get("/api/deals", headers=ana).status_code == 200, "asking is not enough"
+    verify(client, token, inbox[0][1])
+    assert client.get("/api/deals", headers=ana).status_code == 401
+
+
+def test_only_existing_accounts_can_be_reset(client, inbox):
+    assert reset(client).status_code == 400
+    assert inbox == []
+
+
+def test_accounts_from_before_the_college_rule_can_be_reset(client, inbox, ana, monkeypatch):
+    monkeypatch.setattr(main, "COLLEGE_EMAIL_DOMAIN", "other.edu")
+    assert reset(client).status_code == 200
+
+
+def test_reset_codes_are_limited_per_day_and_apart_from_signups(client, inbox, ana, clock):
+    for _ in range(5):
+        assert reset(client).status_code == 200
+    clock(3601)
+    assert reset(client).status_code == 429, "or someone could keep guessing"
+    assert signup(client, email="bo@college.edu").status_code == 200
+    clock(24 * 3600)
+    assert reset(client).status_code == 200
+
+
+def test_passwords_must_be_long_enough(client, inbox, ana):
+    for reply in (reset(client, password="1234567"), signup(client, email="bo@college.edu", password="1234567")):
+        assert reply.status_code == 422
+        assert reply.json()["detail"] == "Use a password of at least 8 characters"
+    assert inbox == []
+
+
+def test_the_reset_email_says_what_it_is_for(monkeypatch, capsys):
+    texts = []
+    monkeypatch.setattr(mail.smtplib, "SMTP_SSL", lambda *a, **k: FakeServer(texts))
+    monkeypatch.setenv("SMTP_USER", "revalue@gmail.com")
+    mail.send_code("ana@college.edu", "012345", is_reset=True)
+    assert "password" in texts[0] and "signing up" not in texts[0]
+
+
+class FakeServer:
+    def __init__(self, texts):
+        self.texts = texts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def login(self, *_):
+        pass
+
+    def send_message(self, message):
+        self.texts.append(message.get_content())
