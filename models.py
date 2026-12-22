@@ -19,3 +19,7 @@ class Product(Base):
     price = Column(Float)
     stock = Column(Integer, default=0)
     image_url = Column(String)
+    size = Column(String)
+    condition = Column(String)
+    original_price = Column(Float)
+    seller_name = Column(String)
