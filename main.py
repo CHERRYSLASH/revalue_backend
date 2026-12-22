@@ -58,21 +58,24 @@ async def add_product(name: str, price: float, description: str, db: Session = D
 
 @app.post("/api/auth/signup")
 async def signup(user: SignUpRequest, db: Session = Depends(database.get_db)):
-    db_user = db.query(models.User).filter(models.User.email == user.email).first()
+    email = user.email.strip().lower()
+    db_user = db.query(models.User).filter(models.User.email == email).first()
     if db_user:
         raise HTTPException(status_code=400, detail="Email already registered")
     
     hashed_pwd = get_password_hash(user.password)
-    new_user = models.User(full_name=user.name, email=user.email, password=hashed_pwd)
+    new_user = models.User(full_name=user.name, email=email, password=hashed_pwd)
     
     db.add(new_user)
     db.commit()
-    return {"message": "User created successfully"}
+
+    token = create_access_token({"sub": email, "name": user.name})
+    return {"access_token": token, "token_type": "bearer"}
 
 @app.post("/api/auth/login")
 async def login(credentials: LoginRequest, db: Session = Depends(database.get_db)):
 
-    user = db.query(models.User).filter(models.User.email == credentials.email).first()
+    user = db.query(models.User).filter(models.User.email == credentials.email.strip().lower()).first()
     
 
     if not user or not verify_password(credentials.password, user.password):
