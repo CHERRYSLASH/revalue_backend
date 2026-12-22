@@ -1,7 +1,7 @@
 import time
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, Column, Float, ForeignKey, Integer, String, UniqueConstraint, func, select
+    JSON, BigInteger, Boolean, Column, Float, ForeignKey, Integer, String, UniqueConstraint, false, func, select
 )
 from sqlalchemy.orm import aliased, column_property
 from database import Base
@@ -14,6 +14,21 @@ class User(Base):
     full_name = Column(String)
     email = Column(String, unique=True, index=True)
     password = Column(String)
+    college_email_confirmed = Column(Boolean, nullable=False, default=False, server_default=false())
+
+class PendingSignup(Base):
+    """Someone who still has to enter the code from their email. Becomes a User once they do."""
+    __tablename__ = "pending_signups"
+
+    # Known only to the app that signed up, so nobody else can confirm it with their own code.
+    token = Column(String, primary_key=True)
+    full_name = Column(String, nullable=False)
+    email = Column(String, nullable=False, index=True)
+    password = Column(String, nullable=False)
+    code_hash = Column(String, nullable=False)
+    codes_sent = Column(Integer, nullable=False)
+    wrong_tries = Column(Integer, nullable=False)
+    last_sent_at = Column(BigInteger, nullable=False)
 
 class Product(Base):
     __tablename__ = "products"

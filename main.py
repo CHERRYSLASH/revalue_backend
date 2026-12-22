@@ -1,4 +1,9 @@
+import hashlib
+import hmac
 import os
+import re
+import secrets
+import time
 import uuid
 from io import BytesIO
 from pathlib import Path
@@ -8,10 +13,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import Annotated, Literal
 import models
 import database
+import mail
 from passlib.context import CryptContext
 from pydantic import BaseModel, StringConstraints
 import jwt
@@ -20,6 +27,9 @@ from datetime import datetime, timedelta
 SECRET_KEY = os.environ["SECRET_KEY"]  # database.py loads .env
 if len(SECRET_KEY) < 32:
     raise RuntimeError("SECRET_KEY needs at least 32 characters. See .env.example.")
+COLLEGE_EMAIL_DOMAIN = os.environ.get("COLLEGE_EMAIL_DOMAIN", "").strip().lower().lstrip("@")
+if not COLLEGE_EMAIL_DOMAIN:
+    print("WARNING: COLLEGE_EMAIL_DOMAIN is not set in .env, so anyone can sign up.", flush=True)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 app = FastAPI(title="Revalue E-Commerce API")
@@ -51,6 +61,13 @@ class SignUpRequest(BaseModel):
     name: str
     email: str
     password: str
+
+class ResendRequest(BaseModel):
+    token: str
+
+class VerifyRequest(BaseModel):
+    token: str
+    code: str
 
 def get_password_hash(password):
     return pwd_context.hash(password)
@@ -438,32 +455,120 @@ def unsave_item(product_id: int, user: CurrentUser, db: Db):
     db.commit()
 
 
-@app.post("/api/auth/signup")
-async def signup(user: SignUpRequest, db: Session = Depends(database.get_db)):
-    email = user.email.strip().lower()
-    db_user = db.query(models.User).filter(models.User.email == email).first()
-    if db_user:
-        raise HTTPException(status_code=400, detail="Email already registered")
-    
-    hashed_pwd = get_password_hash(user.password)
-    new_user = models.User(full_name=user.name, email=email, password=hashed_pwd)
-    
-    db.add(new_user)
-    db.commit()
+CODE_LIFETIME = 15 * 60
+# How long after the last code a new one can be asked for. Older sign-ups are deleted.
+SIGNUP_LIFETIME = 60 * 60
+MAX_WRONG_TRIES = 5
+# Per email address, so nobody can flood someone's inbox or keep guessing with new codes.
+MAX_CODES_PER_HOUR = 5
+SECONDS_BETWEEN_CODES = 60
 
-    token = create_access_token({"sub": email, "name": user.name, "uid": new_user.id})
+def access_token_for(user: models.User) -> dict:
+    token = create_access_token({
+        "sub": user.email,
+        "name": user.full_name,
+        "uid": user.id,
+        "student": user.college_email_confirmed,
+    })
     return {"access_token": token, "token_type": "bearer"}
+
+def hash_code(token: str, code: str) -> str:
+    return hmac.new(SECRET_KEY.encode(), f"{token}:{code}".encode(), hashlib.sha256).hexdigest()
+
+def check_code_limit(email: str, db: Session):
+    db.query(models.PendingSignup).filter(models.PendingSignup.last_sent_at < time.time() - SIGNUP_LIFETIME).delete()
+    sent = db.query(func.sum(models.PendingSignup.codes_sent)).filter_by(email=email).scalar() or 0
+    if sent >= MAX_CODES_PER_HOUR:
+        raise HTTPException(429, "Too many codes were sent to this email. Try again in an hour.")
+
+def send_new_code(signup: models.PendingSignup, db: Session):
+    code = f"{secrets.randbelow(1_000_000):06}"
+    signup.code_hash = hash_code(signup.token, code)
+    signup.codes_sent += 1
+    signup.wrong_tries = 0
+    signup.last_sent_at = int(time.time())
+    # Saved first, as sending can take seconds in which more codes could be asked for.
+    db.commit()
+    try:
+        mail.send_code(signup.email, code)
+    except OSError as error:
+        print(f"Could not send a code: {error!r}", flush=True)
+        # A code that never arrived does not count towards the limit.
+        signup.codes_sent -= 1
+        db.commit()
+        raise HTTPException(503, "The email could not be sent. Try again in a moment.")
+
+def find_pending(token: str, db: Session) -> models.PendingSignup:
+    """Locks the sign-up, so that guesses sent at the same time are all counted."""
+    pending = db.query(models.PendingSignup).filter_by(token=token).with_for_update().first()
+    if not pending or pending.last_sent_at < time.time() - SIGNUP_LIFETIME:
+        raise HTTPException(400, "This sign-up has expired. Go back and create your account again.")
+    return pending
+
+@app.post("/api/auth/signup")
+def signup(user: SignUpRequest, db: Db):
+    """Emails a code. The account is made once verify_signup gets that code."""
+    email = user.email.strip().lower()
+    # No plus sign: ana+2@college.edu would let one student make many accounts.
+    valid = re.fullmatch(r"[a-z0-9._'-]+@([a-z0-9-]+\.)+[a-z0-9-]+", email)
+    if COLLEGE_EMAIL_DOMAIN and not (valid and email.endswith(f"@{COLLEGE_EMAIL_DOMAIN}")):
+        raise HTTPException(422, f"Use your college email, ending in @{COLLEGE_EMAIL_DOMAIN}")
+    if not valid:
+        raise HTTPException(422, "Enter a valid email address")
+    if db.query(models.User).filter_by(email=email).first():
+        raise HTTPException(400, "Email already registered")
+    check_code_limit(email, db)
+
+    pending = models.PendingSignup(
+        token=secrets.token_urlsafe(32),
+        full_name=user.name,
+        email=email,
+        password=get_password_hash(user.password),
+        codes_sent=0,
+    )
+    db.add(pending)
+    send_new_code(pending, db)
+    return {"token": pending.token}
+
+@app.post("/api/auth/signup/resend", status_code=204)
+def resend_code(request: ResendRequest, db: Db):
+    pending = find_pending(request.token, db)
+    if time.time() - pending.last_sent_at < SECONDS_BETWEEN_CODES:
+        raise HTTPException(429, "Wait a minute before asking for another code")
+    check_code_limit(pending.email, db)
+    send_new_code(pending, db)
+
+@app.post("/api/auth/signup/verify")
+def verify_signup(request: VerifyRequest, db: Db):
+    pending = find_pending(request.token, db)
+    if time.time() - pending.last_sent_at > CODE_LIFETIME:
+        raise HTTPException(400, "This code has expired. Ask for a new code.")
+    if pending.wrong_tries >= MAX_WRONG_TRIES:
+        raise HTTPException(400, "Too many wrong tries. Ask for a new code.")
+    if not hmac.compare_digest(pending.code_hash, hash_code(pending.token, request.code.strip())):
+        pending.wrong_tries += 1
+        db.commit()
+        raise HTTPException(400, "That code is not right. Check it and try again.")
+
+    user = models.User(
+        full_name=pending.full_name,
+        email=pending.email,
+        password=pending.password,
+        college_email_confirmed=bool(COLLEGE_EMAIL_DOMAIN) and pending.email.endswith(f"@{COLLEGE_EMAIL_DOMAIN}"),
+    )
+    db.add(user)
+    # Only this one: deleting others with the same email could deadlock. They can no longer succeed, and expire.
+    db.delete(pending)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, "Email already registered")
+    return access_token_for(user)
 
 @app.post("/api/auth/login")
-async def login(credentials: LoginRequest, db: Session = Depends(database.get_db)):
-
+def login(credentials: LoginRequest, db: Db):
     user = db.query(models.User).filter(models.User.email == credentials.email.strip().lower()).first()
-    
-
     if not user or not verify_password(credentials.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    
-
-    token = create_access_token({"sub": user.email, "name": user.full_name, "uid": user.id})
-    return {"access_token": token, "token_type": "bearer"}
-
+    return access_token_for(user)
