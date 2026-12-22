@@ -1,9 +1,14 @@
 import os
+import uuid
+from io import BytesIO
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Depends, Query
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
 from sqlalchemy.orm import Session
-from typing import Annotated, List, Literal
+from typing import Annotated, Literal
 import models
 import database
 from passlib.context import CryptContext
@@ -18,6 +23,14 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 app = FastAPI(title="Revalue E-Commerce API")
 
+UPLOADS = Path(os.environ.get("UPLOAD_DIR") or Path(__file__).parent / "uploads")
+UPLOADS.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOADS), name="uploads")
+
+MAX_PHOTOS = 5
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_PHOTO_PIXELS = 50_000_000
+
 models.Base.metadata.create_all(bind=database.engine)
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -25,7 +38,7 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
 # NaN and infinity cannot be sent as JSON, so one bad price would break the product list.
-Price = Annotated[float, Query(ge=0, allow_inf_nan=False)]
+Price = Annotated[float, Form(ge=0, allow_inf_nan=False)]
 Condition = Literal["New with tags", "Like new", "Good", "Well loved"]
 
 
@@ -69,40 +82,116 @@ def get_current_user(
     return user
 
 
-@app.get("/api/products")
-async def get_products(db: Session = Depends(database.get_db)):
-  
-    return db.query(models.Product).all()
+def clean_photo(upload: UploadFile) -> bytes:
+    """Reads an uploaded photo and returns it as a new, smaller JPEG.
 
-@app.post("/api/products", dependencies=[Depends(get_current_user)])
-async def add_product(
-    name: str,
+    Saving it again proves it is a real image, and drops hidden data such as where it was taken.
+    """
+    data = upload.file.read(MAX_PHOTO_BYTES + 1)
+    if len(data) > MAX_PHOTO_BYTES:
+        raise HTTPException(413, "Each photo can be up to 10 MB")
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as photo:
+            if photo.width * photo.height > MAX_PHOTO_PIXELS:
+                raise HTTPException(413, "That photo is too large")
+            photo = ImageOps.exif_transpose(photo).convert("RGB")
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise HTTPException(422, "That photo could not be read. Use a JPEG, PNG or WebP image.")
+    photo.thumbnail((1200, 1200))
+    out = BytesIO()
+    photo.save(out, "JPEG", quality=85)
+    return out.getvalue()
+
+
+CurrentUser = Annotated[models.User, Depends(get_current_user)]
+Db = Annotated[Session, Depends(database.get_db)]
+
+
+def find_product(product_id: int, db: Session) -> models.Product:
+    product = db.get(models.Product, product_id)
+    if not product:
+        raise HTTPException(404, "This item is no longer for sale")
+    return product
+
+
+@app.get("/api/products")
+def get_products(db: Db):
+    return db.query(models.Product).order_by(models.Product.id.desc()).all()
+
+@app.post("/api/products")
+def add_product(
+    user: CurrentUser,
+    db: Db,
+    name: Annotated[str, Form(min_length=1, max_length=80)],
     price: Price,
-    description: str,
-    stock: Annotated[int, Query(ge=0)] = 0,
-    image_url: str | None = None,
-    size: str | None = None,
-    condition: Condition | None = None,
-    original_price: Price | None = None,
-    seller_name: str | None = None,
-    db: Session = Depends(database.get_db),
+    condition: Annotated[Condition, Form()],
+    photos: Annotated[list[UploadFile], File()],
+    description: Annotated[str, Form(max_length=1000)] = "",
+    size: Annotated[str | None, Form(max_length=20)] = None,
+    # Not "Price | None": FastAPI would drop the limits and the form marker.
+    original_price: Annotated[float | None, Form(ge=0, allow_inf_nan=False)] = None,
 ):
+    if len(photos) > MAX_PHOTOS:
+        raise HTTPException(422, f"Add up to {MAX_PHOTOS} photos")
+
+    # All photos are checked before any is written, so a bad one leaves no files behind.
+    paths = []
+    for data in [clean_photo(photo) for photo in photos]:
+        filename = f"{uuid.uuid4().hex}.jpg"
+        (UPLOADS / filename).write_bytes(data)
+        paths.append(f"/uploads/{filename}")
+
     new_product = models.Product(
         name=name,
         price=price,
         description=description,
-        stock=stock,
-        image_url=image_url,
+        stock=1,
+        image_url=paths[0],
+        photos=paths,
         size=size,
         condition=condition,
         original_price=original_price,
-        seller_name=seller_name,
+        seller_id=user.id,
+        seller_name=user.full_name,
     )
     db.add(new_product)
     db.commit()
     db.refresh(new_product)
     return new_product
 
+@app.delete("/api/products/{product_id}", status_code=204)
+def remove_product(product_id: int, user: CurrentUser, db: Db):
+    product = find_product(product_id, db)
+    if product.seller_id != user.id:
+        raise HTTPException(403, "Only the seller can remove this item")
+    paths = product.photos or []
+    db.query(models.SavedItem).filter_by(product_id=product_id).delete()
+    db.delete(product)
+    db.commit()
+    for path in paths:
+        (UPLOADS / Path(path).name).unlink(missing_ok=True)
+
+
+@app.get("/api/saved")
+def get_saved(user: CurrentUser, db: Db):
+    return (
+        db.query(models.Product)
+        .join(models.SavedItem, models.SavedItem.product_id == models.Product.id)
+        .filter(models.SavedItem.user_id == user.id)
+        .order_by(models.Product.id.desc())
+        .all()
+    )
+
+@app.put("/api/saved/{product_id}", status_code=204)
+def save_item(product_id: int, user: CurrentUser, db: Db):
+    find_product(product_id, db)
+    db.merge(models.SavedItem(user_id=user.id, product_id=product_id))
+    db.commit()
+
+@app.delete("/api/saved/{product_id}", status_code=204)
+def unsave_item(product_id: int, user: CurrentUser, db: Db):
+    db.query(models.SavedItem).filter_by(user_id=user.id, product_id=product_id).delete()
+    db.commit()
 
 
 @app.post("/api/auth/signup")
@@ -118,7 +207,7 @@ async def signup(user: SignUpRequest, db: Session = Depends(database.get_db)):
     db.add(new_user)
     db.commit()
 
-    token = create_access_token({"sub": email, "name": user.name})
+    token = create_access_token({"sub": email, "name": user.name, "uid": new_user.id})
     return {"access_token": token, "token_type": "bearer"}
 
 @app.post("/api/auth/login")
@@ -131,6 +220,6 @@ async def login(credentials: LoginRequest, db: Session = Depends(database.get_db
         raise HTTPException(status_code=401, detail="Invalid email or password")
     
 
-    token = create_access_token({"sub": user.email, "name": user.full_name})
+    token = create_access_token({"sub": user.email, "name": user.full_name, "uid": user.id})
     return {"access_token": token, "token_type": "bearer"}
 

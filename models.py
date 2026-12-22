@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float
+from sqlalchemy import JSON, Column, Float, ForeignKey, Integer, String
 from database import Base
 
 
@@ -23,3 +23,13 @@ class Product(Base):
     condition = Column(String)
     original_price = Column(Float)
     seller_name = Column(String)
+    # Empty for the sample products, which have no real seller.
+    seller_id = Column(Integer, ForeignKey("users.id"))
+    # Paths of all photos. image_url is the first one.
+    photos = Column(JSON)
+
+class SavedItem(Base):
+    __tablename__ = "saved_items"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)

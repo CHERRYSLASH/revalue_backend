@@ -33,7 +33,7 @@ def test_signup_logs_the_user_in():
     assert signup.status_code == 200
     assert signup.json()["token_type"] == "bearer"
     claims = jwt.decode(signup.json()["access_token"], main.SECRET_KEY, algorithms=[main.ALGORITHM])
-    assert (claims["sub"], claims["name"]) == ("ana@example.com", "Ana")
+    assert (claims["sub"], claims["name"], claims["uid"]) == ("ana@example.com", "Ana", 1)
 
     login = client.post("/api/auth/login", json={"email": user["email"], "password": user["password"]})
     assert login.status_code == 200
